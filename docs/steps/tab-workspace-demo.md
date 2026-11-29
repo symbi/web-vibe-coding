@@ -1,3 +1,5 @@
+> **SUPERSEDED — DO NOT USE.** This task brief was created from the pre-Step-4 `main` before PR #5 was merged. The valid Tab Workspace task is now on branch `muse/tab-workspace-demo-v2`, based on the post-Step-4 `main`. Do not implement from this old branch or open a PR from it.
+
 # Tab Workspace Demo：当前窗口分组侧边栏
 
 > 给 Muse 的实现任务。目标是在现有 Relay Highlighter 扩展中增加一个可实际运行的 Tab Workspace 侧边栏 Demo。

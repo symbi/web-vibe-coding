@@ -32,7 +32,10 @@
   // Checked before the allowlist: a hit here is never approved.
   const DENY_ACTION_PATTERN =
     /(merge|delete|remove|close|force|reopen|transfer|archive|visibility|secret|token|key|collaborator|permission|setting|workflow|webhook|release|publish|fork|invite|admin)/i;
-  const PROTECTED_BRANCHES = ["main", "master", "trunk", "default"];
+  const PROTECTED_BRANCHES = ["main", "master", "trunk", "default", "head"];
+  // File pushes under these path prefixes are never approved: files
+  // there can trigger automation that runs with repository secrets.
+  const DENY_PATH_PREFIXES = [".github/"];
   const AUTO_APPROVE_TTL_MS = 2 * 60 * 60 * 1000; // On for at most 2 hours.
   const MAX_CLICKS_PER_HOUR = 20; // Circuit breaker: more than this pauses.
   const MIN_CLICK_GAP_MS = 2000; // Minimum spacing between clicks.
@@ -49,6 +52,9 @@
     "Title",
     "Base",
     "Branch",
+    "Branch or ref",
+    "File path",
+    "Commit",
     "Draft",
   ];
 
@@ -229,6 +235,26 @@
   const inList = (list, value) =>
     list.some((item) => item.toLowerCase() === value.trim().toLowerCase());
 
+  // Branch values are compared after normalization: trim, lowercase,
+  // and drop a leading "refs/heads/" ("refs/heads/main" is still main,
+  // and "HEAD" normalizes to the protected value "head").
+  const normalizeBranch = (value) => {
+    const branch = value.trim().toLowerCase();
+    return branch.startsWith("refs/heads/")
+      ? branch.slice("refs/heads/".length)
+      : branch;
+  };
+
+  // File paths are compared after normalization: trim, lowercase,
+  // backslashes become slashes, and leading "./" or "/" are dropped.
+  const normalizePath = (value) => {
+    let path = value.trim().toLowerCase().replace(/\\/g, "/");
+    while (path.startsWith("/") || path.startsWith("./")) {
+      path = path.startsWith("/") ? path.slice(1) : path.slice(2);
+    }
+    return path;
+  };
+
   const tripCircuitBreaker = () => {
     paused = true;
     enabledUntil = 0;
@@ -281,9 +307,12 @@
       }
     }
 
-    const branch = fields.Branch;
+    // Real cards label the branch "Branch or ref"; older ones used
+    // "Branch". Either label is accepted, "Branch" wins if both appear.
+    const branch =
+      fields.Branch !== undefined ? fields.Branch : fields["Branch or ref"];
     if (branch !== undefined) {
-      if (inList(PROTECTED_BRANCHES, branch)) {
+      if (PROTECTED_BRANCHES.includes(normalizeBranch(branch))) {
         log("branch-protected");
         return "done";
       }
@@ -291,6 +320,25 @@
       // A file push without a readable target branch is not approved.
       log("field-missing");
       return "done";
+    }
+
+    if (isFilePush(action)) {
+      // A file push must name its file, and some paths are never
+      // approved (see DENY_PATH_PREFIXES) — including paths that try
+      // to reach them through a ".." segment.
+      const rawPath = fields["File path"];
+      if (rawPath === undefined) {
+        log("field-missing");
+        return "done";
+      }
+      const path = normalizePath(rawPath);
+      if (
+        DENY_PATH_PREFIXES.some((prefix) => path.startsWith(prefix)) ||
+        path.split("/").includes("..")
+      ) {
+        log("path-denied");
+        return "done";
+      }
     }
 
     const base = fields.Base;

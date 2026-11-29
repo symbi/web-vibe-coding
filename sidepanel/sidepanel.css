@@ -1,0 +1,369 @@
+/* Tab Workspace side panel. Group cards use the Chrome tab-group color
+   as a full soft background; each color maps to --card-bg (soft fill),
+   --card-accent (saturated, for title and markers) and --card-border. */
+
+:root {
+  --page-bg: #f7f7f8;
+  --page-text: #1f1f22;
+  --muted-text: #6b6b70;
+  --row-bg: rgba(255, 255, 255, 0.55);
+  --row-hover-bg: rgba(255, 255, 255, 0.9);
+  --active-bg: #ffffff;
+  --banner-bg: #fff7e0;
+  --banner-border: #e3c766;
+  --banner-text: #4d3d00;
+  --button-bg: #1a56db;
+  --button-text: #ffffff;
+  --input-bg: #ffffff;
+  --input-border: #c9c9ce;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: var(--page-bg);
+  color: var(--page-text);
+}
+
+/* ---- Header ---- */
+
+.panel-header {
+  padding: 12px 12px 8px;
+}
+
+.panel-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.panel-title h1 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.panel-scope {
+  color: var(--muted-text);
+  font-size: 12px;
+}
+
+.search-wrap {
+  margin-top: 10px;
+}
+
+#search {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--input-border);
+  border-radius: 8px;
+  background: var(--input-bg);
+  color: var(--page-text);
+  font: inherit;
+}
+
+#search:disabled {
+  opacity: 0.55;
+}
+
+.search-hint {
+  margin: 6px 2px 0;
+  color: var(--muted-text);
+  font-size: 12px;
+}
+
+/* ---- Permission banner ---- */
+
+.permission-banner {
+  margin: 4px 12px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--banner-border);
+  border-radius: 10px;
+  background: var(--banner-bg);
+  color: var(--banner-text);
+}
+
+.permission-text {
+  margin: 0 0 8px;
+}
+
+#permission-button {
+  border: 0;
+  border-radius: 8px;
+  padding: 7px 12px;
+  background: var(--button-bg);
+  color: var(--button-text);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* ---- Group cards ---- */
+
+.groups {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 12px 16px;
+}
+
+.group-card {
+  --card-bg: #ececf0;
+  --card-accent: #5f6368;
+  --card-border: #cfcfd6;
+  border: 1px solid var(--card-border);
+  border-radius: 14px;
+  background: var(--card-bg);
+  padding: 10px;
+}
+
+.group-card[data-color="grey"] {
+  --card-bg: #ececf0;
+  --card-accent: #5f6368;
+  --card-border: #cfcfd6;
+}
+.group-card[data-color="blue"] {
+  --card-bg: #dbe7fd;
+  --card-accent: #1a56db;
+  --card-border: #a9c3f5;
+}
+.group-card[data-color="red"] {
+  --card-bg: #fadcd7;
+  --card-accent: #c5221f;
+  --card-border: #f0aca4;
+}
+.group-card[data-color="yellow"] {
+  --card-bg: #fdeec0;
+  --card-accent: #a16207;
+  --card-border: #ecd28a;
+}
+.group-card[data-color="green"] {
+  --card-bg: #d7ecd4;
+  --card-accent: #188038;
+  --card-border: #a5d6a7;
+}
+.group-card[data-color="pink"] {
+  --card-bg: #fbd7e5;
+  --card-accent: #c2187b;
+  --card-border: #f2a9c6;
+}
+.group-card[data-color="purple"] {
+  --card-bg: #e6dcf7;
+  --card-accent: #8430ce;
+  --card-border: #c6aef0;
+}
+.group-card[data-color="cyan"] {
+  --card-bg: #d2eff5;
+  --card-accent: #00838f;
+  --card-border: #9fd8e0;
+}
+.group-card[data-color="orange"] {
+  --card-bg: #fde5cb;
+  --card-accent: #d35400;
+  --card-border: #f5c48d;
+}
+.group-card.group-ungrouped {
+  --card-bg: #f0f0f2;
+  --card-accent: #5f6368;
+  --card-border: #d4d4da;
+}
+
+.group-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.group-dot {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--card-accent);
+}
+
+.group-name {
+  flex: 1;
+  min-width: 0;
+  font-weight: 700;
+  color: var(--card-accent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.group-count {
+  flex: none;
+  color: var(--card-accent);
+  font-size: 12px;
+  opacity: 0.85;
+}
+
+.group-toggle {
+  flex: none;
+  border: 1px solid var(--card-border);
+  border-radius: 6px;
+  background: var(--row-bg);
+  color: var(--card-accent);
+  font-size: 12px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+/* ---- Tab rows ---- */
+
+.tab-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tab-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: var(--row-bg);
+  color: var(--page-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tab-row:hover {
+  background: var(--row-hover-bg);
+}
+
+.tab-row:focus-visible,
+.group-toggle:focus-visible,
+#permission-button:focus-visible,
+#search:focus-visible {
+  outline: 2px solid var(--card-accent, #1a56db);
+  outline-offset: 1px;
+}
+
+/* The active tab must be unmistakable: solid background, accent border
+   and left bar, bold title, plus a text pill. */
+.tab-row.active {
+  background: var(--active-bg);
+  border-color: var(--card-accent);
+  box-shadow: inset 3px 0 0 var(--card-accent);
+  font-weight: 600;
+}
+
+.favicon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+}
+
+.favicon-placeholder {
+  background: var(--card-accent);
+  opacity: 0.35;
+}
+
+.tab-title {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.active-pill {
+  flex: none;
+  border-radius: 999px;
+  padding: 1px 7px;
+  background: var(--card-accent);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.empty-state {
+  margin: 24px 16px;
+  color: var(--muted-text);
+  text-align: center;
+}
+
+/* ---- Dark mode: same hues, deeper fills so colors stay readable ---- */
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page-bg: #1d1d20;
+    --page-text: #ececf1;
+    --muted-text: #a3a3ab;
+    --row-bg: rgba(255, 255, 255, 0.07);
+    --row-hover-bg: rgba(255, 255, 255, 0.14);
+    --active-bg: #2e2e33;
+    --banner-bg: #3a3210;
+    --banner-border: #8a7420;
+    --banner-text: #f2df9e;
+    --input-bg: #2a2a2e;
+    --input-border: #4a4a52;
+  }
+
+  .group-card[data-color="grey"] {
+    --card-bg: #333338;
+    --card-accent: #c9c9d1;
+    --card-border: #55555e;
+  }
+  .group-card[data-color="blue"] {
+    --card-bg: #233a66;
+    --card-accent: #9db9f8;
+    --card-border: #3d5a99;
+  }
+  .group-card[data-color="red"] {
+    --card-bg: #5a2b26;
+    --card-accent: #f5a49c;
+    --card-border: #8a463e;
+  }
+  .group-card[data-color="yellow"] {
+    --card-bg: #57481a;
+    --card-accent: #f5d97a;
+    --card-border: #85702c;
+  }
+  .group-card[data-color="green"] {
+    --card-bg: #274a2c;
+    --card-accent: #9ed6a5;
+    --card-border: #406b45;
+  }
+  .group-card[data-color="pink"] {
+    --card-bg: #57253c;
+    --card-accent: #f5a9c9;
+    --card-border: #84405f;
+  }
+  .group-card[data-color="purple"] {
+    --card-bg: #3d2c5e;
+    --card-accent: #cdb2f5;
+    --card-border: #5f4894;
+  }
+  .group-card[data-color="cyan"] {
+    --card-bg: #1f4750;
+    --card-accent: #9adbe3;
+    --card-border: #356873;
+  }
+  .group-card[data-color="orange"] {
+    --card-bg: #59371a;
+    --card-accent: #f7bd85;
+    --card-border: #855a30;
+  }
+  .group-card.group-ungrouped {
+    --card-bg: #2b2b2f;
+    --card-accent: #c9c9d1;
+    --card-border: #4c4c54;
+  }
+
+  .active-pill {
+    color: #1d1d20;
+  }
+}

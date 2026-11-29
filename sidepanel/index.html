@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tab Workspace</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header class="panel-header">
+      <div class="panel-title">
+        <h1>Tab Workspace</h1>
+        <span class="panel-scope">此窗口</span>
+      </div>
+      <div class="search-wrap">
+        <input
+          id="search"
+          type="search"
+          placeholder="搜索标签页标题"
+          aria-label="搜索标签页标题"
+        />
+        <p id="search-hint" class="search-hint" hidden>
+          启用网页标题后可以搜索。
+        </p>
+      </div>
+    </header>
+
+    <section id="permission-banner" class="permission-banner" hidden>
+      <p class="permission-text">
+        现在只能看到分组、数量和当前标签。启用后可以显示每个网页的标题和图标。
+      </p>
+      <button id="permission-button" type="button">启用网页标题和图标</button>
+    </section>
+
+    <main id="groups" class="groups" aria-live="polite"></main>
+    <p id="empty-state" class="empty-state" hidden></p>
+
+    <script src="sidepanel.js"></script>
+  </body>
+</html>

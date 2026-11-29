@@ -3,7 +3,11 @@
   "name": "Relay Highlighter",
   "version": "0.4.0",
   "description": "Shows a red border on the page with the latest AI reply so you know where to copy from.",
-  "permissions": ["storage"],
+  "permissions": ["storage", "sidePanel", "tabGroups"],
+  "optional_permissions": ["tabs"],
+  "background": { "service_worker": "background/service-worker.js" },
+  "action": { "default_title": "Open Tab Workspace" },
+  "side_panel": { "default_path": "sidepanel/index.html" },
   "content_scripts": [
     {
       "matches": [

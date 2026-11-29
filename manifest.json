@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Relay Highlighter",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "description": "Shows a red border on the page with the latest AI reply so you know where to copy from.",
   "permissions": ["storage"],
   "content_scripts": [
@@ -13,6 +13,11 @@
         "https://claude.ai/*"
       ],
       "js": ["src/content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://muse.ai/*", "https://*.muse.ai/*"],
+      "js": ["src/auto-approve.js"],
       "run_at": "document_idle"
     }
   ]

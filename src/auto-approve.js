@@ -1,0 +1,505 @@
+"use strict";
+
+// Relay Highlighter, step 4: narrow-allowlist auto-approve for Muse's
+// GitHub approval cards on muse.ai.
+//
+// This clicks the "Allow" button on a GitHub approval card so the user
+// does not have to catch every card before it expires. Because that
+// button is the user's own confirmation gate, this feature is built to
+// fail closed:
+//   - It is OFF by default and only runs after the user turns it on with
+//     Option+Shift+A; it turns itself off again after a fixed TTL.
+//   - It clicks only when every parsed card field matches the narrow
+//     allowlist below. Anything unreadable or unexpected means no click.
+//   - Dangerous actions (merge, delete, force, settings, ...) are never
+//     auto-approved, even if they would otherwise match.
+//   - Card text is used only in memory for matching. Logs contain only
+//     a reason code and the time, never any field value.
+
+(() => {
+  // ---- Configuration (edit these to change what may be approved) ----
+
+  const ALLOWED_ACCOUNT = "symbi";
+  const ALLOWED_OWNERS = ["symbi"];
+  const ALLOWED_REPOS = ["remember", "web-vibe-coding"];
+  // Matched case-insensitively against the card's trimmed Action text.
+  const ALLOWED_ACTION_PATTERNS = [
+    /^create a github pull request$/i, // Create a pull request.
+    /^create (a )?(github )?branch/i, // Create a branch.
+    /(push|commit|create or update|update|create).*file/i, // Push/update files.
+    /^(get|list|search|read|fetch|view)\b/i, // Read-only actions.
+  ];
+  // Checked before the allowlist: a hit here is never approved.
+  const DENY_ACTION_PATTERN =
+    /(merge|delete|remove|close|force|reopen|transfer|archive|visibility|secret|token|key|collaborator|permission|setting|workflow|webhook|release|publish|fork|invite|admin)/i;
+  const PROTECTED_BRANCHES = ["main", "master", "trunk", "default"];
+  const AUTO_APPROVE_TTL_MS = 2 * 60 * 60 * 1000; // On for at most 2 hours.
+  const MAX_CLICKS_PER_HOUR = 20; // Circuit breaker: more than this pauses.
+  const MIN_CLICK_GAP_MS = 2000; // Minimum spacing between clicks.
+  const SCAN_DEBOUNCE_MS = 300; // Wait this long after a DOM change to scan.
+  const CLICK_VERIFY_MS = 3000; // After a click, check the button went away.
+
+  const STORAGE_KEY = "relay.autoApproveUntil"; // ms timestamp; absent/past = off.
+  const CARD_TITLE_PHRASE = "perform this action on your github account";
+  const KNOWN_LABELS = [
+    "Action",
+    "Account",
+    "Repository owner",
+    "Repository",
+    "Title",
+    "Base",
+    "Branch",
+    "Draft",
+  ];
+
+  // Run at most once per page.
+  if (document.documentElement.dataset.relayAutoApproveInjected) return;
+  document.documentElement.dataset.relayAutoApproveInjected = "1";
+
+  // After the extension is reloaded or updated, an old content script's
+  // context is invalidated; detect that and shut down quietly.
+  const isContextValid = () => {
+    try {
+      return Boolean(chrome.runtime && chrome.runtime.id);
+    } catch {
+      return false;
+    }
+  };
+
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const timeNow = () => {
+    const d = new Date();
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  };
+  const timeShort = (ts) => {
+    const d = new Date(ts);
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  };
+
+  // Logs carry only a reason code and the time. Never field values.
+  const log = (code) => console.debug(`[Relay-Approve] ${code} at=${timeNow()}`);
+
+  // ---- Storage helpers (every call guarded; failures mean "off") ----
+
+  const storageGet = (key) =>
+    new Promise((resolve) => {
+      try {
+        chrome.storage.local.get(key, (items) => {
+          if (chrome.runtime.lastError) {
+            resolve(undefined);
+            return;
+          }
+          resolve(items ? items[key] : undefined);
+        });
+      } catch {
+        resolve(undefined);
+      }
+    });
+
+  const storageSet = (entries) => {
+    try {
+      chrome.storage.local.set(entries, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch {
+      // A failed write just leaves the feature off; stay quiet.
+    }
+  };
+
+  const storageRemove = (key) => {
+    try {
+      chrome.storage.local.remove(key, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch {
+      // Nothing sensible to do; the in-memory state is already off.
+    }
+  };
+
+  // ---- State ----
+
+  let enabledUntil = 0; // ms timestamp while on; 0 = off.
+  let paused = false; // Circuit breaker tripped: off, badge shows "paused".
+  let stopped = false; // Context invalidated: fully shut down.
+  let observer = null;
+  let scanTimer = null;
+  let lastClickAt = 0;
+  let clickTimestamps = [];
+  const processedCards = new WeakSet(); // Card containers already decided.
+  const deferredCards = new WeakSet(); // Cards waiting out the click gap.
+  const seenNonCards = new WeakSet(); // Allow buttons already logged as not-a-card.
+
+  const isOn = () => !stopped && !paused && enabledUntil > Date.now();
+
+  // ---- Badge (Shadow DOM, never intercepts clicks) ----
+
+  let badgeHost = null;
+  let badgeLabel = null;
+
+  const ensureBadge = () => {
+    if (badgeHost) return;
+    badgeHost = document.createElement("div");
+    badgeHost.style.cssText =
+      "position:fixed;left:12px;bottom:12px;z-index:2147483647;pointer-events:none;";
+    const shadow = badgeHost.attachShadow({ mode: "open" });
+    badgeLabel = document.createElement("div");
+    badgeLabel.style.cssText =
+      "pointer-events:none;font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;" +
+      "color:#fff;background:rgba(20,20,20,0.88);border:1px solid #e5262b;" +
+      "border-radius:6px;padding:4px 8px;";
+    shadow.appendChild(badgeLabel);
+    document.documentElement.appendChild(badgeHost);
+  };
+
+  const removeBadge = () => {
+    if (badgeHost) {
+      try {
+        badgeHost.remove();
+      } catch {
+        // Already gone.
+      }
+      badgeHost = null;
+      badgeLabel = null;
+    }
+  };
+
+  const updateBadge = () => {
+    if (paused) {
+      ensureBadge();
+      badgeLabel.textContent = "Auto-approve paused";
+      return;
+    }
+    if (isOn()) {
+      ensureBadge();
+      badgeLabel.textContent = `Auto-approve ON until ${timeShort(enabledUntil)}`;
+      return;
+    }
+    removeBadge();
+  };
+
+  // ---- Card scanning ----
+
+  const textOf = (el) => {
+    try {
+      const t = el.innerText !== undefined ? el.innerText : el.textContent;
+      return typeof t === "string" ? t : "";
+    } catch {
+      return "";
+    }
+  };
+
+  const buttonText = (btn) => textOf(btn).trim().toLowerCase();
+
+  // Walk up from the Allow button to find the approval-card container:
+  // the first ancestor (at most 10 levels) whose text contains the
+  // GitHub card title phrase. Returns null for other services' prompts.
+  const findCardContainer = (btn) => {
+    let node = btn;
+    for (let depth = 0; depth < 10; depth += 1) {
+      node = node.parentElement;
+      if (!node) return null;
+      if (textOf(node).toLowerCase().includes(CARD_TITLE_PHRASE)) return node;
+    }
+    return null;
+  };
+
+  // Split the card's text into label -> value fields. A value that is
+  // itself a known label means the field is missing.
+  const parseFields = (container) => {
+    const segments = textOf(container)
+      .split(/[\n\t]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    const fields = {};
+    for (let i = 0; i < segments.length; i += 1) {
+      const label = segments[i];
+      if (!KNOWN_LABELS.includes(label) || label in fields) continue;
+      const next = segments[i + 1];
+      if (next !== undefined && !KNOWN_LABELS.includes(next)) fields[label] = next;
+    }
+    return fields;
+  };
+
+  const matchesAny = (patterns, text) => patterns.some((p) => p.test(text));
+  const isCreatePr = (action) => ALLOWED_ACTION_PATTERNS[0].test(action);
+  const isCreateBranch = (action) => ALLOWED_ACTION_PATTERNS[1].test(action);
+  const isFilePush = (action) => ALLOWED_ACTION_PATTERNS[2].test(action);
+  const isRepoAction = (action) =>
+    isCreatePr(action) || isCreateBranch(action) || isFilePush(action);
+  const inList = (list, value) =>
+    list.some((item) => item.toLowerCase() === value.trim().toLowerCase());
+
+  const tripCircuitBreaker = () => {
+    paused = true;
+    enabledUntil = 0;
+    storageRemove(STORAGE_KEY);
+    stopObserver();
+    updateBadge();
+    log("rate-limited");
+  };
+
+  // Judge one card. Returns "done" when the card is settled (clicked or
+  // rejected) and "defer" when it must wait out the minimum click gap.
+  const evaluateCard = (container, allowButton) => {
+    const fields = parseFields(container);
+
+    const actionValue = fields.Action;
+    if (actionValue === undefined) {
+      log("field-missing");
+      return "done";
+    }
+    const action = actionValue.trim();
+    if (DENY_ACTION_PATTERN.test(action)) {
+      log("denied-by-list");
+      return "done";
+    }
+    if (!matchesAny(ALLOWED_ACTION_PATTERNS, action)) {
+      log("action-not-allowed");
+      return "done";
+    }
+
+    const account = fields.Account;
+    if (account === undefined) {
+      log("field-missing");
+      return "done";
+    }
+    if (account.trim().toLowerCase() !== ALLOWED_ACCOUNT.toLowerCase()) {
+      log("account-mismatch");
+      return "done";
+    }
+
+    if (isRepoAction(action)) {
+      const owner = fields["Repository owner"];
+      const repo = fields.Repository;
+      if (owner === undefined || repo === undefined) {
+        log("field-missing");
+        return "done";
+      }
+      if (!inList(ALLOWED_OWNERS, owner) || !inList(ALLOWED_REPOS, repo)) {
+        log("repo-not-allowed");
+        return "done";
+      }
+    }
+
+    const branch = fields.Branch;
+    if (branch !== undefined) {
+      if (inList(PROTECTED_BRANCHES, branch)) {
+        log("branch-protected");
+        return "done";
+      }
+    } else if (isFilePush(action)) {
+      // A file push without a readable target branch is not approved.
+      log("field-missing");
+      return "done";
+    }
+
+    const base = fields.Base;
+    if (base !== undefined && base.trim() !== "main") {
+      log("base-not-main");
+      return "done";
+    }
+
+    // All checks passed. Enforce the click-rate limits before clicking.
+    const now = Date.now();
+    clickTimestamps = clickTimestamps.filter((t) => now - t < 60 * 60 * 1000);
+    if (clickTimestamps.length >= MAX_CLICKS_PER_HOUR) {
+      tripCircuitBreaker();
+      return "done";
+    }
+    if (now - lastClickAt < MIN_CLICK_GAP_MS) {
+      if (!deferredCards.has(container)) {
+        deferredCards.add(container);
+        setTimeout(() => scheduleScan(), MIN_CLICK_GAP_MS - (now - lastClickAt));
+      }
+      return "defer";
+    }
+
+    lastClickAt = now;
+    clickTimestamps.push(now);
+    try {
+      allowButton.click();
+    } catch {
+      // A click that throws is treated like an ignored click below.
+    }
+    log("clicked");
+    setTimeout(() => {
+      if (stopped) return;
+      let stillThere = false;
+      try {
+        stillThere = document.contains(allowButton);
+      } catch {
+        stillThere = false;
+      }
+      // The site may ignore scripted clicks; surface that, never retry.
+      if (stillThere) log("click-ineffective");
+    }, CLICK_VERIFY_MS);
+    return "done";
+  };
+
+  const scan = () => {
+    if (!isOn()) return;
+    let buttons;
+    try {
+      buttons = document.querySelectorAll("button");
+    } catch {
+      return;
+    }
+    buttons.forEach((btn) => {
+      if (!isOn()) return;
+      if (buttonText(btn) !== "allow") return;
+      const container = findCardContainer(btn);
+      if (!container) {
+        if (!seenNonCards.has(btn)) {
+          seenNonCards.add(btn);
+          log("not-github-card");
+        }
+        return;
+      }
+      if (processedCards.has(container)) return;
+      let hasDeny = false;
+      try {
+        container.querySelectorAll("button").forEach((b) => {
+          if (buttonText(b) === "deny") hasDeny = true;
+        });
+      } catch {
+        hasDeny = false;
+      }
+      if (!hasDeny) {
+        processedCards.add(container);
+        log("not-github-card");
+        return;
+      }
+      if (evaluateCard(container, btn) !== "defer") processedCards.add(container);
+    });
+  };
+
+  const scheduleScan = () => {
+    if (scanTimer) clearTimeout(scanTimer);
+    scanTimer = setTimeout(() => {
+      scanTimer = null;
+      scan();
+    }, SCAN_DEBOUNCE_MS);
+  };
+
+  const startObserver = () => {
+    if (observer || stopped) return;
+    try {
+      observer = new MutationObserver(() => scheduleScan());
+      observer.observe(document.body, { childList: true, subtree: true });
+    } catch {
+      observer = null;
+      return;
+    }
+    scheduleScan();
+  };
+
+  function stopObserver() {
+    if (observer) {
+      try {
+        observer.disconnect();
+      } catch {
+        // Already disconnected.
+      }
+      observer = null;
+    }
+    if (scanTimer) {
+      clearTimeout(scanTimer);
+      scanTimer = null;
+    }
+  }
+
+  // ---- On/off control ----
+
+  const applyState = () => {
+    if (isOn()) {
+      updateBadge();
+      startObserver();
+    } else {
+      stopObserver();
+      updateBadge();
+    }
+  };
+
+  const toggle = () => {
+    if (!isContextValid()) {
+      shutdown();
+      return;
+    }
+    if (isOn()) {
+      enabledUntil = 0;
+      storageRemove(STORAGE_KEY);
+    } else {
+      paused = false;
+      enabledUntil = Date.now() + AUTO_APPROVE_TTL_MS;
+      storageSet({ [STORAGE_KEY]: enabledUntil });
+    }
+    applyState();
+  };
+
+  // Option+Shift+A toggles the feature. Capture phase, like content.js.
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (!event || event.repeat) return;
+      if (event.code !== "KeyA" || !event.altKey || !event.shiftKey) return;
+      try {
+        event.preventDefault();
+      } catch {
+        // Nothing depends on this succeeding.
+      }
+      toggle();
+    },
+    true
+  );
+
+  // Keep tabs in sync: another tab toggling updates this page too.
+  try {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (stopped || areaName !== "local" || !changes[STORAGE_KEY]) return;
+      const value = changes[STORAGE_KEY].newValue;
+      if (typeof value === "number" && value > Date.now()) {
+        enabledUntil = value;
+        paused = false;
+      } else {
+        enabledUntil = 0;
+        // A local "paused" badge survives the removal it caused; an
+        // explicit off from another tab arrives the same way, and the
+        // badge text is the only difference, so keep paused as-is.
+      }
+      applyState();
+    });
+  } catch {
+    // Without sync this page still works from its own state.
+  }
+
+  function shutdown() {
+    if (stopped) return;
+    stopped = true;
+    stopObserver();
+    removeBadge();
+    clearInterval(ticker);
+  }
+
+  // Expiry and context checks run once a second: when the TTL passes
+  // the feature really turns off, not just on the next click.
+  const ticker = setInterval(() => {
+    if (!isContextValid()) {
+      shutdown();
+      return;
+    }
+    if (enabledUntil && Date.now() >= enabledUntil) {
+      enabledUntil = 0;
+      storageRemove(STORAGE_KEY);
+      stopObserver();
+      updateBadge();
+      log("expired");
+    }
+  }, 1000);
+
+  // Initial state: adopt a still-valid "on" window set in another tab.
+  storageGet(STORAGE_KEY).then((value) => {
+    if (stopped) return;
+    if (typeof value === "number" && value > Date.now()) enabledUntil = value;
+    applyState();
+  });
+})();

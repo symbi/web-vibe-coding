@@ -28,6 +28,11 @@
   const MIN_BURST_MS = 1500; // A burst must last at least this long.
   const MIN_MUTATIONS = 10; // A burst needs at least this many counted records.
   const MIN_ADDED_CHARS = 40; // A burst needs at least this much added text (estimated).
+  // Whole-reply path: Muse sometimes pastes an entire reply at once
+  // (real log: 129 ms, 8 records, 458 chars), while observed UI noise
+  // never added more than ~70 chars, so a burst adding this much text
+  // counts as a reply regardless of duration or record count.
+  const LARGE_ADDED_CHARS = 250;
   const NAV_GRACE_MS = 3000; // Ignore changes this long after load / URL change.
   const USER_ACTIVITY_GRACE_MS = 1500; // After the user types in an editable area, ignore page changes this long.
 
@@ -268,8 +273,13 @@
       }
       const durationMs =
         burstStart === null || lastMutationAt === null ? 0 : lastMutationAt - burstStart;
-      const accepted =
+      // Path A (streaming): a sustained, sizeable burst.
+      const viaStream =
         durationMs >= MIN_BURST_MS && mutations >= MIN_MUTATIONS && addedChars >= MIN_ADDED_CHARS;
+      // Path B (whole reply at once): a lot of text appeared, however fast.
+      const viaLarge = addedChars >= LARGE_ADDED_CHARS;
+      const accepted = viaStream || viaLarge;
+      const via = viaStream ? "stream" : viaLarge ? "large" : "none";
       // Single-line debug string: numbers, local time, the verdict, and
       // structural target signatures only, never page text. One line so
       // it can be copied straight out of the console for tuning.
@@ -277,7 +287,7 @@
         .map(([signature, count]) => `${signature}:${count}`)
         .join("|");
       console.debug(
-        `[Relay] burst ended accepted=${accepted} durationMs=${Math.round(durationMs)} ` +
+        `[Relay] burst ended accepted=${accepted} via=${via} durationMs=${Math.round(durationMs)} ` +
           `mutations=${mutations} addedChars=${addedChars} at=${timeNow()} top=${top || "none"}`
       );
       resetBurst();

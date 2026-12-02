@@ -7,8 +7,8 @@
 // does not have to catch every card before it expires. Because that
 // button is the user's own confirmation gate, this feature is built to
 // fail closed:
-//   - It is OFF by default and only runs after the user turns it on with
-//     Option+Shift+A; it turns itself off again after a fixed TTL.
+//   - It is ON by default and never expires. Option+Shift+A pauses or
+//     resumes it; the pause is remembered across pages and tabs.
 //   - It clicks only when every parsed card field matches the narrow
 //     allowlist below. Anything unreadable or unexpected means no click.
 //   - Dangerous actions (merge, delete, force, settings, ...) are never
@@ -36,13 +36,12 @@
   // File pushes under these path prefixes are never approved: files
   // there can trigger automation that runs with repository secrets.
   const DENY_PATH_PREFIXES = [".github/"];
-  const AUTO_APPROVE_TTL_MS = 2 * 60 * 60 * 1000; // On for at most 2 hours.
   const MAX_CLICKS_PER_HOUR = 20; // Circuit breaker: more than this pauses.
   const MIN_CLICK_GAP_MS = 2000; // Minimum spacing between clicks.
   const SCAN_DEBOUNCE_MS = 300; // Wait this long after a DOM change to scan.
   const CLICK_VERIFY_MS = 3000; // After a click, check the button went away.
 
-  const STORAGE_KEY = "relay.autoApproveUntil"; // ms timestamp; absent/past = off.
+  const STORAGE_OFF_KEY = "relay.autoApproveOff"; // true = user paused; absent/false = on.
   const CARD_TITLE_PHRASE = "perform this action on your github account";
   const KNOWN_LABELS = [
     "Action",
@@ -77,15 +76,11 @@
     const d = new Date();
     return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
   };
-  const timeShort = (ts) => {
-    const d = new Date(ts);
-    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-  };
-
   // Logs carry only a reason code and the time. Never field values.
   const log = (code) => console.debug(`[Relay-Approve] ${code} at=${timeNow()}`);
 
-  // ---- Storage helpers (every call guarded; failures mean "off") ----
+  // ---- Storage helpers (every call guarded; a failed read of the
+  // pause flag resolves to undefined, which means "on", the default) ----
 
   const storageGet = (key) =>
     new Promise((resolve) => {
@@ -112,20 +107,10 @@
     }
   };
 
-  const storageRemove = (key) => {
-    try {
-      chrome.storage.local.remove(key, () => {
-        void chrome.runtime.lastError;
-      });
-    } catch {
-      // Nothing sensible to do; the in-memory state is already off.
-    }
-  };
-
   // ---- State ----
 
-  let enabledUntil = 0; // ms timestamp while on; 0 = off.
-  let paused = false; // Circuit breaker tripped: off, badge shows "paused".
+  let userOff = false; // User paused via Option+Shift+A (persisted).
+  let paused = false; // Circuit breaker tripped: in-memory pause only.
   let stopped = false; // Context invalidated: fully shut down.
   let observer = null;
   let scanTimer = null;
@@ -135,7 +120,7 @@
   const deferredCards = new WeakSet(); // Cards waiting out the click gap.
   const seenNonCards = new WeakSet(); // Allow buttons already logged as not-a-card.
 
-  const isOn = () => !stopped && !paused && enabledUntil > Date.now();
+  const isOn = () => !stopped && !paused && !userOff;
 
   // ---- Badge (Shadow DOM, never intercepts clicks) ----
 
@@ -169,18 +154,33 @@
     }
   };
 
+  const BADGE_STYLE_ON =
+    "pointer-events:none;font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;" +
+    "color:#fff;background:rgba(20,20,20,0.88);border:1px solid #e5262b;" +
+    "border-radius:6px;padding:4px 8px;";
+  const BADGE_STYLE_OFF =
+    "pointer-events:none;font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;" +
+    "color:#9aa0a6;background:rgba(20,20,20,0.55);border:1px solid #5f6368;" +
+    "border-radius:6px;padding:4px 8px;";
+
   const updateBadge = () => {
+    if (stopped) {
+      removeBadge();
+      return;
+    }
+    ensureBadge();
     if (paused) {
-      ensureBadge();
-      badgeLabel.textContent = "Auto-approve paused";
+      badgeLabel.style.cssText = BADGE_STYLE_ON;
+      badgeLabel.textContent = "Auto-approve paused (rate limit)";
       return;
     }
-    if (isOn()) {
-      ensureBadge();
-      badgeLabel.textContent = `Auto-approve ON until ${timeShort(enabledUntil)}`;
+    if (userOff) {
+      badgeLabel.style.cssText = BADGE_STYLE_OFF;
+      badgeLabel.textContent = "Auto-approve OFF (Option+Shift+A to resume)";
       return;
     }
-    removeBadge();
+    badgeLabel.style.cssText = BADGE_STYLE_ON;
+    badgeLabel.textContent = "Auto-approve ON";
   };
 
   // ---- Card scanning ----
@@ -255,10 +255,10 @@
     return path;
   };
 
+  // The circuit breaker pauses only in memory: it never writes the
+  // persisted user-pause flag, so a page refresh clears it.
   const tripCircuitBreaker = () => {
     paused = true;
-    enabledUntil = 0;
-    storageRemove(STORAGE_KEY);
     stopObserver();
     updateBadge();
     log("rate-limited");
@@ -468,18 +468,22 @@
     }
   };
 
+  // Option+Shift+A now means pause / resume. Resuming from the
+  // circuit breaker also clears the click history that tripped it.
   const toggle = () => {
     if (!isContextValid()) {
       shutdown();
       return;
     }
-    if (isOn()) {
-      enabledUntil = 0;
-      storageRemove(STORAGE_KEY);
-    } else {
+    if (paused) {
       paused = false;
-      enabledUntil = Date.now() + AUTO_APPROVE_TTL_MS;
-      storageSet({ [STORAGE_KEY]: enabledUntil });
+      clickTimestamps = [];
+    } else if (userOff) {
+      userOff = false;
+      storageSet({ [STORAGE_OFF_KEY]: false });
+    } else {
+      userOff = true;
+      storageSet({ [STORAGE_OFF_KEY]: true });
     }
     applyState();
   };
@@ -500,20 +504,13 @@
     true
   );
 
-  // Keep tabs in sync: another tab toggling updates this page too.
+  // Keep tabs in sync: another tab pausing or resuming updates this
+  // page too. Only the persisted user-pause flag is synced; the
+  // circuit breaker is per-page and in memory only.
   try {
     chrome.storage.onChanged.addListener((changes, areaName) => {
-      if (stopped || areaName !== "local" || !changes[STORAGE_KEY]) return;
-      const value = changes[STORAGE_KEY].newValue;
-      if (typeof value === "number" && value > Date.now()) {
-        enabledUntil = value;
-        paused = false;
-      } else {
-        enabledUntil = 0;
-        // A local "paused" badge survives the removal it caused; an
-        // explicit off from another tab arrives the same way, and the
-        // badge text is the only difference, so keep paused as-is.
-      }
+      if (stopped || areaName !== "local" || !changes[STORAGE_OFF_KEY]) return;
+      userOff = changes[STORAGE_OFF_KEY].newValue === true;
       applyState();
     });
   } catch {
@@ -528,26 +525,21 @@
     clearInterval(ticker);
   }
 
-  // Expiry and context checks run once a second: when the TTL passes
-  // the feature really turns off, not just on the next click.
+  // Once a second, check only that the extension context is still
+  // alive; there is no expiry anymore.
   const ticker = setInterval(() => {
-    if (!isContextValid()) {
-      shutdown();
-      return;
-    }
-    if (enabledUntil && Date.now() >= enabledUntil) {
-      enabledUntil = 0;
-      storageRemove(STORAGE_KEY);
-      stopObserver();
-      updateBadge();
-      log("expired");
-    }
+    if (!isContextValid()) shutdown();
   }, 1000);
 
-  // Initial state: adopt a still-valid "on" window set in another tab.
-  storageGet(STORAGE_KEY).then((value) => {
+  // Start ON right away; do not wait for storage. If a persisted user
+  // pause is read afterwards, it is applied then. A failed or hanging
+  // read therefore leaves the feature on, which is the default.
+  applyState();
+  storageGet(STORAGE_OFF_KEY).then((value) => {
     if (stopped) return;
-    if (typeof value === "number" && value > Date.now()) enabledUntil = value;
-    applyState();
+    if (value === true) {
+      userOff = true;
+      applyState();
+    }
   });
 })();

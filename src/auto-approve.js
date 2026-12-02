@@ -34,7 +34,14 @@
     "token", "key", "ssh", "gpg", "oauth", "collaborator", "invite",
     "permission", "admin", "setting", "protection", "ruleset",
   ];
-  const DENY_ACTION_RE = new RegExp(DENY_KEYWORDS.join("|"), "i");
+  // Single exception to the danger list, granted by the user:
+  // deleting ONE file is restorable from Git history, so a card
+  // whose whole Action text is exactly "delete a (GitHub) file(s)
+  // (from GitHub)" is not rejected for the "delete" keyword. Every
+  // other delete action (branch, repository, tag, release, secret,
+  // ...) stays denied, and any other danger keyword still rejects.
+  const ALLOWED_DELETE_ACTION_PATTERN =
+    /^delete (a |an )?(github )?files?( from github)?$/i;
   // Action classification, used only to decide which fields a card
   // must carry — there is no action allowlist anymore.
   const CREATE_PR_RE = /^create a github pull request$/i;
@@ -65,6 +72,7 @@
     "Branch",
     "Branch or ref",
     "File path",
+    "Content",
     "Commit",
     "Draft",
   ];
@@ -277,10 +285,12 @@
     isCreatePr(action) || isCreateBranch(action) || isFilePush(action);
   // The first DENY_KEYWORDS entry (in list order) found in the
   // Action text, or null. The returned string is always one of the
-  // constants, safe to put in the log as kw=<keyword>.
-  const denyKeywordIn = (action) => {
+  // constants, safe to put in the log as kw=<keyword>. `skip` names
+  // one keyword to ignore (the single-delete exception skips only
+  // "delete"; any other keyword still rejects the card).
+  const denyKeywordIn = (action, skip) => {
     const lower = action.toLowerCase();
-    return DENY_KEYWORDS.find((kw) => lower.includes(kw)) || null;
+    return DENY_KEYWORDS.find((kw) => kw !== skip && lower.includes(kw)) || null;
   };
   const inList = (list, value) =>
     list.some((item) => item.toLowerCase() === value.trim().toLowerCase());
@@ -325,8 +335,14 @@
       return "done";
     }
     const action = actionValue.trim();
-    if (DENY_ACTION_RE.test(action)) {
-      log("denied-by-list", denyKeywordIn(action) || undefined);
+    // The single-delete exception is matched against the whole
+    // whitespace-normalized Action text, anchors included.
+    const allowedDelete = ALLOWED_DELETE_ACTION_PATTERN.test(
+      normalizeSpaces(action)
+    );
+    const denyKw = denyKeywordIn(action, allowedDelete ? "delete" : null);
+    if (denyKw) {
+      log("denied-by-list", denyKw);
       return "done";
     }
 
@@ -346,7 +362,7 @@
     // repository fields at all is only approved when it is read-only.
     const owner = fields["Repository owner"];
     const repo = fields.Repository;
-    if (isRepoAction(action)) {
+    if (isRepoAction(action) || allowedDelete) {
       if (owner === undefined || repo === undefined) {
         log("missing-repo-fields");
         return "done";
@@ -382,7 +398,7 @@
       return "done";
     }
 
-    if (isFilePush(action)) {
+    if (isFilePush(action) || allowedDelete) {
       // Every path that could be read is checked; a ".." segment in
       // any of them rejects the whole card. How many paths there are,
       // whether their numbering is complete, and whether the card

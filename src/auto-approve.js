@@ -36,6 +36,7 @@
   // File pushes under these path prefixes are never approved: files
   // there can trigger automation that runs with repository secrets.
   const DENY_PATH_PREFIXES = [".github/"];
+  const MAX_FILES_PER_PUSH = 50; // More files than this in one push: not approved.
   const MAX_CLICKS_PER_HOUR = 20; // Circuit breaker: more than this pauses.
   const MIN_CLICK_GAP_MS = 2000; // Minimum spacing between clicks.
   const SCAN_DEBOUNCE_MS = 300; // Wait this long after a DOM change to scan.
@@ -209,21 +210,63 @@
     return null;
   };
 
-  // Split the card's text into label -> value fields. A value that is
-  // itself a known label means the field is missing.
+  // Multi-file push cards list one path per file under numbered
+  // labels like "Files · 1 · File path" (the separator is some
+  // punctuation character; the book does not pin down which one).
+  const FILE_PATH_LABEL_RE =
+    /^files\s*[^\w\s]\s*(\d+)\s*[^\w\s]\s*file path$/i;
+  const FILES_LABEL_RE = /^files\s*[^\w\s]\s*\d+\s*[^\w\s]/i;
+  // Signs that the card is not showing every file it will push.
+  const TRUNCATION_RES = [/^\+?\s*\d+\s+more\b/i, /^showing\s+\d+\s+of\s+\d+/i];
+
+  // Collapse every run of whitespace (including non-breaking spaces)
+  // into one regular space. Used for label matching only.
+  const normalizeSpaces = (s) => s.replace(/\s+/g, " ").trim();
+
+  // Split the card's text into label -> value fields, the numbered
+  // per-file paths, and a truncation flag. A value that is itself a
+  // label (known, numbered-path, or any other "Files · N · ..." label)
+  // means the field is missing; other "Files · N · ..." labels are
+  // ignored entirely.
   const parseFields = (container) => {
     const segments = textOf(container)
       .split(/[\n\t]+/)
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
+    const norms = segments.map(normalizeSpaces);
+    const isLabelLike = (i) =>
+      KNOWN_LABELS.includes(norms[i]) || FILES_LABEL_RE.test(norms[i]);
     const fields = {};
+    const fileEntries = []; // [{ index, path }] in card order.
+    let hasDuplicateIndex = false;
+    let truncated = false;
     for (let i = 0; i < segments.length; i += 1) {
-      const label = segments[i];
-      if (!KNOWN_LABELS.includes(label) || label in fields) continue;
+      const norm = norms[i];
+      if (
+        TRUNCATION_RES.some((re) => re.test(norm)) ||
+        norm.toLowerCase().includes("truncated")
+      ) {
+        truncated = true;
+      }
+      const numbered = FILE_PATH_LABEL_RE.exec(norm);
+      if (numbered) {
+        const index = parseInt(numbered[1], 10);
+        if (fileEntries.some((e) => e.index === index)) {
+          hasDuplicateIndex = true;
+          continue;
+        }
+        const next = segments[i + 1];
+        fileEntries.push({
+          index,
+          path: next !== undefined && !isLabelLike(i + 1) ? next : undefined,
+        });
+        continue;
+      }
+      if (!KNOWN_LABELS.includes(norm) || norm in fields) continue;
       const next = segments[i + 1];
-      if (next !== undefined && !KNOWN_LABELS.includes(next)) fields[label] = next;
+      if (next !== undefined && !isLabelLike(i + 1)) fields[norm] = next;
     }
-    return fields;
+    return { fields, fileEntries, hasDuplicateIndex, truncated };
   };
 
   const matchesAny = (patterns, text) => patterns.some((p) => p.test(text));
@@ -267,7 +310,8 @@
   // Judge one card. Returns "done" when the card is settled (clicked or
   // rejected) and "defer" when it must wait out the minimum click gap.
   const evaluateCard = (container, allowButton) => {
-    const fields = parseFields(container);
+    const { fields, fileEntries, hasDuplicateIndex, truncated } =
+      parseFields(container);
 
     const actionValue = fields.Action;
     if (actionValue === undefined) {
@@ -323,21 +367,46 @@
     }
 
     if (isFilePush(action)) {
-      // A file push must name its file, and some paths are never
-      // approved (see DENY_PATH_PREFIXES) — including paths that try
-      // to reach them through a ".." segment.
-      const rawPath = fields["File path"];
-      if (rawPath === undefined) {
+      // A file push must name every file it will push. A card that
+      // shows signs of truncation, or whose numbered file entries do
+      // not form a complete 1..N sequence, cannot be fully checked.
+      if (truncated || hasDuplicateIndex) {
         log("field-missing");
         return "done";
       }
-      const path = normalizePath(rawPath);
-      if (
-        DENY_PATH_PREFIXES.some((prefix) => path.startsWith(prefix)) ||
-        path.split("/").includes("..")
-      ) {
-        log("path-denied");
+      const rawPaths = [];
+      if (fields["File path"] !== undefined) rawPaths.push(fields["File path"]);
+      if (fileEntries.length > 0) {
+        const indices = fileEntries.map((e) => e.index).sort((a, b) => a - b);
+        const complete = indices.every((value, i) => value === i + 1);
+        if (!complete || fileEntries.some((e) => e.path === undefined)) {
+          log("field-missing");
+          return "done";
+        }
+        fileEntries
+          .slice()
+          .sort((a, b) => a.index - b.index)
+          .forEach((e) => rawPaths.push(e.path));
+      }
+      if (rawPaths.length === 0) {
+        log("field-missing");
         return "done";
+      }
+      if (rawPaths.length > MAX_FILES_PER_PUSH) {
+        log("too-many-files");
+        return "done";
+      }
+      // Every path must pass the path rules; one bad path rejects
+      // the whole card (see DENY_PATH_PREFIXES and ".." segments).
+      for (const rawPath of rawPaths) {
+        const path = normalizePath(rawPath);
+        if (
+          DENY_PATH_PREFIXES.some((prefix) => path.startsWith(prefix)) ||
+          path.split("/").includes("..")
+        ) {
+          log("path-denied");
+          return "done";
+        }
       }
     }
 

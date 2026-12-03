@@ -19,7 +19,10 @@
 //     denied-by-list (with kw=<a DENY_KEYWORDS constant>),
 //     missing-action, missing-account, account-mismatch,
 //     missing-repo-fields, repo-not-allowed, path-denied,
-//     not-github-card, rate-limited, click-ineffective.
+//     not-github-card, rate-limited, click-ineffective, and for
+//     public-link upload cards: missing-upload-fields,
+//     upload-name-denied, upload-type-denied, upload-too-large,
+//     upload-visibility, upload-expiry.
 
 (() => {
   // ---- Configuration (edit these to change what may be approved) ----
@@ -56,12 +59,30 @@
   // paths; the ".." path-segment check below still applies.
   const DENY_PATH_PREFIXES = [];
   const MAX_CLICKS_PER_HOUR = 60; // Circuit breaker: more than this pauses.
+  // Public-link upload cards (not GitHub): anyone with the link can
+  // read the file, so these cards are approved only for ordinary
+  // document/media/archive names, at most 50 MB, expiring within
+  // 72 hours. Names that smell like credentials or key material are
+  // never uploaded automatically.
+  const UPLOAD_ALLOWED_EXTENSIONS = [
+    "png", "jpg", "jpeg", "gif", "webp", "zip", "pdf", "txt", "md",
+    "json", "csv", "mp4", "mov", "webm", "mp3", "wav", "m4a",
+  ];
+  const UPLOAD_DENY_NAME_KEYWORDS = [
+    "env", "key", "secret", "token", "password", "passwd",
+    "credential", "pem", "id_rsa", "id_ed25519", "p12", "pfx", "har",
+    "cookie", "sqlite", "keychain", "wallet", "seed", "private",
+    "ssh", "kdbx", "npmrc", "netrc", "auth", "session",
+  ];
+  const UPLOAD_MAX_BYTES = 52428800; // 50 MB.
+  const UPLOAD_MAX_EXPIRY_HOURS = 72;
   const MIN_CLICK_GAP_MS = 2000; // Minimum spacing between clicks.
   const SCAN_DEBOUNCE_MS = 300; // Wait this long after a DOM change to scan.
   const CLICK_VERIFY_MS = 3000; // After a click, check the button went away.
 
   const STORAGE_OFF_KEY = "relay.autoApproveOff"; // true = user paused; absent/false = on.
   const CARD_TITLE_PHRASE = "perform this action on your github account";
+  const UPLOAD_CARD_TITLE_PHRASE = "upload this file and create a public link";
   const KNOWN_LABELS = [
     "Action",
     "Account",
@@ -222,14 +243,17 @@
   const buttonText = (btn) => textOf(btn).trim().toLowerCase();
 
   // Walk up from the Allow button to find the approval-card container:
-  // the first ancestor (at most 10 levels) whose text contains the
-  // GitHub card title phrase. Returns null for other services' prompts.
+  // the first ancestor (at most 10 levels) whose text contains one of
+  // the known card title phrases. Returns { container, type } with
+  // type "github" or "upload", or null for other services' prompts.
   const findCardContainer = (btn) => {
     let node = btn;
     for (let depth = 0; depth < 10; depth += 1) {
       node = node.parentElement;
       if (!node) return null;
-      if (textOf(node).toLowerCase().includes(CARD_TITLE_PHRASE)) return node;
+      const text = textOf(node).toLowerCase();
+      if (text.includes(CARD_TITLE_PHRASE)) return { container: node, type: "github" };
+      if (text.includes(UPLOAD_CARD_TITLE_PHRASE)) return { container: node, type: "upload" };
     }
     return null;
   };
@@ -324,9 +348,102 @@
     log("rate-limited");
   };
 
-  // Judge one card. Returns "done" when the card is settled (clicked or
-  // rejected) and "defer" when it must wait out the minimum click gap.
-  const evaluateCard = (container, allowButton) => {
+  // ---- Public-link upload cards ----
+
+  const UPLOAD_LABELS = ["File", "Size", "Visibility", "Expires"];
+
+  // Same segment walk as the GitHub parser, with the upload labels.
+  const parseUploadFields = (container) => {
+    const segments = textOf(container)
+      .split(/[\n\t]+/)
+      .map((x) => x.trim())
+      .filter((x) => x.length > 0);
+    const norms = segments.map(normalizeSpaces);
+    const fields = {};
+    for (let i = 0; i < segments.length; i += 1) {
+      if (!UPLOAD_LABELS.includes(norms[i]) || norms[i] in fields) continue;
+      const next = segments[i + 1];
+      if (next !== undefined && !UPLOAD_LABELS.includes(normalizeSpaces(next))) {
+        fields[norms[i]] = next;
+      }
+    }
+    return fields;
+  };
+
+  // "881674 B", "1.5 MB" -> bytes (1024-based), or null if unparsable.
+  const parseUploadSize = (value) => {
+    const m = /^(\d+(?:\.\d+)?)\s*(B|KB|MB|GB)$/i.exec(normalizeSpaces(value));
+    if (!m) return null;
+    const mult = { B: 1, KB: 1024, MB: 1024 * 1024, GB: 1024 * 1024 * 1024 };
+    return parseFloat(m[1]) * mult[m[2].toUpperCase()];
+  };
+
+  // "In 48 hr", "48 hours", "30 min" -> hours, or null if unparsable.
+  const parseUploadExpiryHours = (value) => {
+    const m = /^(?:in\s+)?(\d+(?:\.\d+)?)\s*(min|mins|minute|minutes|hr|hrs|hour|hours|day|days)$/i.exec(
+      normalizeSpaces(value)
+    );
+    if (!m) return null;
+    const unit = m[2].toLowerCase();
+    const n = parseFloat(m[1]);
+    if (unit.startsWith("min")) return n / 60;
+    if (unit.startsWith("day")) return n * 24;
+    return n; // hr / hrs / hour / hours.
+  };
+
+  // Judge an upload card's fields. Returns true when it may be
+  // clicked; otherwise logs the reason code and returns false.
+  const checkUploadCard = (container) => {
+    const fields = parseUploadFields(container);
+    if (UPLOAD_LABELS.some((label) => fields[label] === undefined)) {
+      log("missing-upload-fields");
+      return false;
+    }
+    const name = fields.File.trim().toLowerCase();
+    if (
+      name.startsWith(".") ||
+      name.includes("/") ||
+      name.includes("\\") ||
+      name.split(/[\\/]/).includes("..") ||
+      UPLOAD_DENY_NAME_KEYWORDS.some((kw) => name.includes(kw))
+    ) {
+      log("upload-name-denied");
+      return false;
+    }
+    const dot = name.lastIndexOf(".");
+    const ext = dot >= 0 ? name.slice(dot + 1) : "";
+    if (!UPLOAD_ALLOWED_EXTENSIONS.includes(ext)) {
+      log("upload-type-denied");
+      return false;
+    }
+    const bytes = parseUploadSize(fields.Size);
+    if (bytes === null) {
+      log("missing-upload-fields");
+      return false;
+    }
+    if (bytes > UPLOAD_MAX_BYTES) {
+      log("upload-too-large");
+      return false;
+    }
+    if (
+      !normalizeSpaces(fields.Visibility)
+        .toLowerCase()
+        .startsWith("anyone with the link")
+    ) {
+      log("upload-visibility");
+      return false;
+    }
+    const hours = parseUploadExpiryHours(fields.Expires);
+    if (hours === null || hours > UPLOAD_MAX_EXPIRY_HOURS) {
+      log("upload-expiry");
+      return false;
+    }
+    return true;
+  };
+
+  // Judge one GitHub card's fields. Returns "pass" when it may be
+  // clicked, "done" when it was rejected (reason already logged).
+  const evaluateGithubCard = (container) => {
     const { fields, filePaths } = parseFields(container);
 
     const actionValue = fields.Action;
@@ -418,6 +535,20 @@
       }
     }
 
+    return "pass";
+  };
+
+  // Judge one card of either type, then run the shared click flow
+  // (circuit breaker, minimum click gap, click, no-retry verify).
+  // Returns "done" when the card is settled (clicked or rejected)
+  // and "defer" when it must wait out the minimum click gap.
+  const evaluateCard = (container, allowButton, type) => {
+    if (type === "upload") {
+      if (!checkUploadCard(container)) return "done";
+    } else if (evaluateGithubCard(container) !== "pass") {
+      return "done";
+    }
+
     // All checks passed. Enforce the click-rate limits before clicking.
     const now = Date.now();
     clickTimestamps = clickTimestamps.filter((t) => now - t < 60 * 60 * 1000);
@@ -466,14 +597,15 @@
     buttons.forEach((btn) => {
       if (!isOn()) return;
       if (buttonText(btn) !== "allow") return;
-      const container = findCardContainer(btn);
-      if (!container) {
+      const found = findCardContainer(btn);
+      if (!found) {
         if (!seenNonCards.has(btn)) {
           seenNonCards.add(btn);
           log("not-github-card");
         }
         return;
       }
+      const container = found.container;
       if (processedCards.has(container)) return;
       let hasDeny = false;
       try {
@@ -488,7 +620,7 @@
         log("not-github-card");
         return;
       }
-      if (evaluateCard(container, btn) !== "defer") processedCards.add(container);
+      if (evaluateCard(container, btn, found.type) !== "defer") processedCards.add(container);
     });
   };
 

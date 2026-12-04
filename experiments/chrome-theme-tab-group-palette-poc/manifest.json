@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "Tab Group Palette PoC — Relay Highlighter experiment",
+  "version": "0.1.0",
+  "description": "Proof-of-concept Chrome theme: tests whether a theme can recolor tab groups via the experimental tab_group_color_palette key. See README.md — on current Chromium the key is not parsed at all.",
+  "theme": {
+    "colors": {
+      "frame": [232, 234, 237],
+      "toolbar": [255, 255, 255],
+      "tab_text": [32, 33, 36],
+      "tab_background_text": [95, 99, 104]
+    },
+    "tab_group_color_palette": {
+      "grey_override": -1,
+      "blue_override": 210,
+      "red_override": 0,
+      "yellow_override": 55,
+      "green_override": 140,
+      "pink_override": 320,
+      "purple_override": 265,
+      "cyan_override": 185,
+      "orange_override": 30
+    }
+  }
+}

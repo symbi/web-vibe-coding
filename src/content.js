@@ -39,6 +39,10 @@
   const NAV_GRACE_MS = 3000; // Ignore changes this long after load / URL change.
   const USER_ACTIVITY_GRACE_MS = 1500; // After the user types in an editable area, ignore page changes this long.
   const SEND_VERIFY_MS = 1500; // After a send gesture, the input must clear within this window to count as sent.
+  // For this long after a confirmed send, page changes are the echo of
+  // the user's own message being rendered, not an AI reply: a reply
+  // has to wait for the model to generate it, so it cannot be earlier.
+  const SEND_ECHO_MS = 800;
 
   // After the extension is reloaded, old content scripts lose their context
   // (chrome.runtime.id becomes empty). Check this and stop quietly instead
@@ -186,6 +190,7 @@
     let addedChars = 0;
     let quietTimer = null;
     let lastUserActivityAt = -Infinity; // Last input event inside an editable area.
+    let echoIgnoreUntil = -Infinity; // Own-message echo window after a confirmed send.
     const targetCounts = new Map(); // Structural signature -> count, for debug logs.
     let graceUntil = performance.now() + NAV_GRACE_MS;
     let lastHref = location.href;
@@ -305,6 +310,17 @@
       if (stopped) return;
       if (!isContextValid()) {
         stopDetector();
+        return;
+      }
+      // A send is being verified, or the page is still rendering the
+      // user's own just-sent message: changes are not a reply.
+      if (sendVerify !== null || performance.now() < echoIgnoreUntil) {
+        if (burstStart !== null) {
+          console.debug(
+            `[Relay] burst discarded (own message) mutations=${mutations} addedChars=${addedChars} at=${timeNow()}`
+          );
+          resetBurst();
+        }
         return;
       }
       // The user is typing: changes anywhere on the page (previews,
@@ -443,6 +459,11 @@
       const len = editableLength(el);
       if (len === 0 || len < initialLength * 0.2) {
         cancelSendVerify();
+        // The page is about to render the user's own message: ignore
+        // changes for a short window and drop any burst that may
+        // already have started counting it.
+        echoIgnoreUntil = performance.now() + SEND_ECHO_MS;
+        resetBurst();
         clearLatest();
         console.debug(`[Relay] send detected via=${via} at=${timeNow()}`);
       }

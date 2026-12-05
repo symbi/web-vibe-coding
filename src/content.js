@@ -8,6 +8,9 @@
 // border follows AI replies, not the user), debug logs carry structural
 // target signatures (never text), and a stale border removes itself
 // after the extension is reloaded.
+// Step 5: when the user sends a message here (Enter or a send button,
+// confirmed by the input box actually clearing), relay.latest is
+// removed so every page's border goes out until the next reply lands.
 (() => {
   // Prevent duplicate injection: bail out if this script already ran on this page.
   const FLAG = "relayHighlighterInjected";
@@ -35,6 +38,11 @@
   const LARGE_ADDED_CHARS = 250;
   const NAV_GRACE_MS = 3000; // Ignore changes this long after load / URL change.
   const USER_ACTIVITY_GRACE_MS = 1500; // After the user types in an editable area, ignore page changes this long.
+  const SEND_VERIFY_MS = 1500; // After a send gesture, the input must clear within this window to count as sent.
+  // For this long after a confirmed send, page changes are the echo of
+  // the user's own message being rendered, not an AI reply: a reply
+  // has to wait for the model to generate it, so it cannot be earlier.
+  const SEND_ECHO_MS = 800;
 
   // After the extension is reloaded, old content scripts lose their context
   // (chrome.runtime.id becomes empty). Check this and stop quietly instead
@@ -182,6 +190,7 @@
     let addedChars = 0;
     let quietTimer = null;
     let lastUserActivityAt = -Infinity; // Last input event inside an editable area.
+    let echoIgnoreUntil = -Infinity; // Own-message echo window after a confirmed send.
     const targetCounts = new Map(); // Structural signature -> count, for debug logs.
     let graceUntil = performance.now() + NAV_GRACE_MS;
     let lastHref = location.href;
@@ -210,6 +219,7 @@
         // Already gone; nothing to do.
       }
       resetBurst();
+      cancelSendVerify();
       clearInterval(hrefTimer);
       try {
         border.style.display = "none";
@@ -302,6 +312,17 @@
         stopDetector();
         return;
       }
+      // A send is being verified, or the page is still rendering the
+      // user's own just-sent message: changes are not a reply.
+      if (sendVerify !== null || performance.now() < echoIgnoreUntil) {
+        if (burstStart !== null) {
+          console.debug(
+            `[Relay] burst discarded (own message) mutations=${mutations} addedChars=${addedChars} at=${timeNow()}`
+          );
+          resetBurst();
+        }
+        return;
+      }
       // The user is typing: changes anywhere on the page (previews,
       // counters, suggestion panels around the input box) are not a reply.
       if (performance.now() - lastUserActivityAt < USER_ACTIVITY_GRACE_MS) {
@@ -353,6 +374,11 @@
     const onUserActivity = (event) => {
       if (isInEditable(event.target)) {
         lastUserActivityAt = performance.now();
+        // Remember the editable element itself (reference only, never
+        // its content): a later send-button click is judged against it.
+        const root = editableRootOf(event.target);
+        if (root) lastEditableEl = root;
+        checkSendCleared();
       }
     };
     for (const type of [
@@ -366,6 +392,159 @@
     ]) {
       document.addEventListener(type, onUserActivity, { capture: true, passive: true });
     }
+
+    // --- Send detection (Step 5) ---
+    // A send gesture alone proves nothing (Enter also means newline
+    // or IME confirm), so a gesture only starts a short verification:
+    // if the input's length then drops to zero (or under 20% of what
+    // it was), the message really was sent and the shared latest
+    // marker is cleared. Only lengths are ever read, never the text.
+    let lastEditableEl = null; // Most recent editable element used.
+    let sendVerify = null; // { el, initialLength, via, timer, poll, observer }
+
+    // The editable root element for an event target or record node.
+    const editableRootOf = (node) => {
+      const el = node && node.nodeType === 3 ? node.parentElement : node;
+      if (!el || typeof el.closest !== "function") return null;
+      return (
+        el.closest(
+          'textarea, input, [contenteditable]:not([contenteditable="false"])'
+        ) || el
+      );
+    };
+
+    // Length of an editable element's content (number only).
+    const editableLength = (el) => {
+      try {
+        if (!el) return 0;
+        if (typeof el.value === "string") return el.value.length;
+        return el.textContent ? el.textContent.length : 0;
+      } catch {
+        return 0;
+      }
+    };
+
+    const cancelSendVerify = () => {
+      if (!sendVerify) return;
+      clearTimeout(sendVerify.timer);
+      clearInterval(sendVerify.poll);
+      if (sendVerify.observer) {
+        try {
+          sendVerify.observer.disconnect();
+        } catch {
+          // Already gone; nothing to do.
+        }
+      }
+      sendVerify = null;
+    };
+
+    const checkSendCleared = () => {
+      if (!sendVerify || stopped) return;
+      if (!isContextValid()) {
+        cancelSendVerify();
+        return;
+      }
+      const { el, initialLength, via } = sendVerify;
+      let present = false;
+      try {
+        present = document.contains(el);
+      } catch {
+        present = false;
+      }
+      if (!present) {
+        // The box itself is gone; clearing cannot be confirmed.
+        cancelSendVerify();
+        return;
+      }
+      const len = editableLength(el);
+      if (len === 0 || len < initialLength * 0.2) {
+        cancelSendVerify();
+        // The page is about to render the user's own message: ignore
+        // changes for a short window and drop any burst that may
+        // already have started counting it.
+        echoIgnoreUntil = performance.now() + SEND_ECHO_MS;
+        resetBurst();
+        clearLatest();
+        console.debug(`[Relay] send detected via=${via} at=${timeNow()}`);
+      }
+    };
+
+    const beginSendVerify = (el, via) => {
+      if (sendVerify || stopped || !isContextValid()) return; // One at a time.
+      const initialLength = editableLength(el);
+      if (initialLength === 0) return; // An empty box sends nothing.
+      const state = { el, initialLength, via, timer: null, poll: null, observer: null };
+      sendVerify = state;
+      state.timer = setTimeout(() => {
+        if (sendVerify === state) cancelSendVerify();
+      }, SEND_VERIFY_MS);
+      state.poll = setInterval(checkSendCleared, 100);
+      try {
+        state.observer = new MutationObserver(checkSendCleared);
+        state.observer.observe(el, { childList: true, subtree: true, characterData: true });
+      } catch {
+        state.observer = null; // The poll still covers the check.
+      }
+      checkSendCleared();
+    };
+
+    // Enter inside an editable area (no Shift, not an IME confirm;
+    // Cmd/Ctrl+Enter counts too). Deliberately does NOT touch
+    // lastUserActivityAt: sending must not suppress the next reply.
+    document.addEventListener(
+      "keydown",
+      (event) => {
+        if (stopped || !isContextValid()) return;
+        if (event.key !== "Enter" || event.shiftKey) return;
+        if (event.isComposing || event.keyCode === 229) return;
+        if (!isInEditable(event.target)) return;
+        const root = editableRootOf(event.target);
+        if (root) beginSendVerify(root, "enter");
+      },
+      { capture: true, passive: true }
+    );
+
+    // A click on a send-like button (the button may be the target or
+    // within 4 ancestors of it), judged against the most recently
+    // used editable element.
+    const SEND_BUTTON_WORDS = ["send", "submit", "发送"];
+    document.addEventListener(
+      "click",
+      (event) => {
+        if (stopped || !isContextValid()) return;
+        let node = event.target;
+        for (let depth = 0; node && depth <= 4; depth += 1) {
+          const el = node.nodeType === 3 ? node.parentElement : node;
+          if (!el) return;
+          const isButton =
+            el.tagName === "BUTTON" ||
+            (typeof el.getAttribute === "function" && el.getAttribute("role") === "button");
+          if (isButton) {
+            const attrs = ["aria-label", "data-testid", "title"].map((name) => {
+              try {
+                return (el.getAttribute(name) || "").toLowerCase();
+              } catch {
+                return "";
+              }
+            });
+            if (attrs.some((v) => SEND_BUTTON_WORDS.some((w) => v.includes(w)))) {
+              if (lastEditableEl) {
+                let present = false;
+                try {
+                  present = document.contains(lastEditableEl);
+                } catch {
+                  present = false;
+                }
+                if (present) beginSendVerify(lastEditableEl, "click");
+              }
+              return;
+            }
+          }
+          node = el.parentElement;
+        }
+      },
+      { capture: true, passive: true }
+    );
 
     const observer = new MutationObserver(onMutations);
 
